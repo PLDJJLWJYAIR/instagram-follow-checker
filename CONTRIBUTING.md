@@ -6,7 +6,7 @@
 
 1. 在 Chrome 中将仓库根目录加载为已解压扩展。
 2. 修改后重新加载扩展并刷新自己的 Instagram 主页。
-3. 用 `node --test scanner.test.cjs` 执行测试。
+3. 用 `node --test scanner.test.cjs monitor.test.cjs` 执行测试。
 4. 用 `python3 build_release.py` 生成发布包及校验文件。
 
 尽量让改动集中在一个问题。修复误判、重试或持久化问题时请补充有意义的回归测试；不要把外部网站的真实个人数据写入测试。

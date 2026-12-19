@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Instagram Follow Checker",
-  "version": "5.2.0",
+  "version": "5.4.1",
   "description": "一键读取当前关注与粉丝，自动续扫并核验没有关注你的账号。",
-  "permissions": ["storage", "activeTab", "tabs", "scripting", "downloads"],
+  "permissions": ["storage", "activeTab", "tabs", "scripting", "downloads", "alarms", "notifications"],
   "host_permissions": ["https://www.instagram.com/*"],
   "background": { "service_worker": "background.js" },
   "action": {

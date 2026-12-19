@@ -7,9 +7,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 FILES = (
-    "manifest.json", "background.js", "content-v2.js", "popup.html",
+    "manifest.json", "background.js", "monitor.js", "content-v2.js", "popup.html",
     "popup.js", "report.js", "style.css", "guide.html", "README.txt",
-    "使用说明.md", "PRIVACY.md",
+    "使用说明.md", "PRIVACY.md", "checkpoint.html", "checkpoint.js", "local-files.js",
 )
 
 def build():

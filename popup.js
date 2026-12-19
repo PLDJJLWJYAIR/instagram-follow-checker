@@ -1,5 +1,5 @@
 const $ = (selector) => document.querySelector(selector);
-const REQUIRED_CONTENT_VERSION = "5.2.0";
+const REQUIRED_CONTENT_VERSION = "5.4.1";
 
 const extensionContextAvailable = Boolean(globalThis.chrome?.runtime?.id && globalThis.chrome?.tabs?.query);
 
@@ -9,6 +9,11 @@ if (!extensionContextAvailable) {
 }
 
 function render(snapshot) {
+  if (snapshot && !verifiedSnapshotVersion(snapshot.version)) {
+    snapshot = { ...snapshot, partial: true, hasPrevious: false,
+      unresolved: [...new Set([...(snapshot.unresolved || []), ...(snapshot.notFollowingBack || [])])],
+      notFollowingBack: [] };
+  }
   const notFollowingBack = snapshot?.notFollowingBack || [];
   const unfollowed = snapshot?.unfollowed || [];
   $("#notFollowingBackCount").textContent = snapshot ? notFollowingBack.length : "—";
@@ -53,8 +58,22 @@ async function sendToInstagram(tab, message) {
 }
 
 async function loadSnapshot() {
-  const { latest, scanState, scanCheckpoint, exportState } = await chrome.storage.local.get(["latest", "scanState", "scanCheckpoint", "exportState"]);
+  const { latest, scanState, scanCheckpoint, exportState, followerWatch:w } = await chrome.storage.local.get(["latest", "scanState", "scanCheckpoint", "exportState","followerWatch"]);
+  $("#watchToggle").textContent = w ? "关闭长期检测" : "开启长期检测";
+  $("#watchToggle").setAttribute("aria-pressed", String(Boolean(w)));
+  $("#watchToggle").disabled = scanState?.status === "resetting";
+  $("#watchNow").hidden = !w;
+  $("#watchNow").disabled = Boolean(w?.job) || scanState?.status === "resetting";
+  $("#watchEvent").hidden = !w?.event;
+  $("#watchNames").textContent = w?.event ? new Date(w.event.at).toLocaleString() + "\n" + w.event.names.map(n => "@"+n).join("\n") : "";
+  $("#watchStatus").textContent = w ? [`@${w.profile}`, w.paused ? "已暂停，页面恢复后点「立即检查人数」。" : "", w.message,
+    Number.isInteger(w.seen) ? `最近读数：${w.seen}` : "", w.checked ? new Date(w.checked).toLocaleString() : ""].filter(Boolean).join(" · ") : "未开启，不会在后台访问 Instagram。";
   render(latest);
+  $("#savedLists").hidden = !latest;
+  for (const r of savedRosters(latest)) {
+    $("#" + r.key + "Summary").textContent = r.summary;
+    $("#" + r.key + "Names").textContent = latest ? r.lines.join("\n") : "";
+  }
   $("#exportStatus").textContent = exportState?.message || (latest
     ? `可导出最近保存的扫描结果（${latest.at || "时间未记录"}）。`
     : "尚无已保存的扫描结果；扫描完成后可以导出。断点不等于扫描结果。");
@@ -68,13 +87,19 @@ async function loadSnapshot() {
   const checkpointNote = checkpointParts.length ? ` 已保存断点：${checkpointParts.join("，")}。` : "";
   const startedAt = scanState?.startedAt ? new Date(scanState.updatedAt || scanState.startedAt).getTime() : 0;
   const staleRunning = scanState?.status === "running" && startedAt && Date.now() - startedAt > 15 * 60 * 1000;
-  $("#scan").textContent = checkpointParts.length ? "继续检查未互关" : "一键检查未互关";
+  $("#reset").disabled = scanState?.status === "resetting";
+  if (scanState?.status === "resetting") {
+    $("#scan").disabled = true;
+    $("#status").textContent = scanState.message;
+    return;
+  }
+  $("#scan").textContent = checkpointParts.length ? "重新检查未互关" : "一键检查未互关";
 
   if (scanState?.status === "running" && !staleRunning) {
     $("#status").textContent = scanState.message || "扫描正在后台进行……";
     $("#scan").disabled = true;
   } else if (staleRunning) {
-    $("#status").textContent = `上次扫描已经中断。${checkpointNote}点击“继续扫描”即可接着合并。`;
+    $("#status").textContent = `上次进度可能已经停滞。${checkpointNote}可点击“中断并清零”后重新扫描。`;
     $("#scan").disabled = false;
   } else if (scanState?.status === "complete") {
     $("#status").textContent = latest?.warning
@@ -86,8 +111,35 @@ async function loadSnapshot() {
     $("#scan").disabled = false;
   } else {
     $("#scan").disabled = !extensionContextAvailable;
+    $("#status").textContent = scanState?.message || "请打开自己的 Instagram 个人主页。";
   }
+  if (latest && !verifiedSnapshotVersion(latest.version) && scanState?.status !== "running") {
+    $("#status").textContent += " 旧版结果未通过新版核验，请中断并清零后重新扫描。";
+  }
+  if (w?.job) $("#scan").disabled = true;
 }
+
+async function changeWatch(type) {
+  const button = type === "WATCH_NOW" ? $("#watchNow") : $("#watchToggle");
+  button.disabled = true;
+  try {
+    const req = {type};
+    if (type === "WATCH_ON") {
+      const tab = await activeInstagramTab();
+      const own = await sendToInstagram(tab, {type:"WATCH_IDENTIFY"});
+      if (!own?.ok) throw new Error(own?.error || "请打开自己的个人主页。");
+      req.tabId = tab.id;
+    }
+    const answer = await chrome.runtime.sendMessage(req);
+    if (!answer?.ok) throw new Error(answer?.error || "操作未完成，请重新加载扩展。");
+    await loadSnapshot();
+  } catch (e) { button.disabled = false; $("#watchStatus").textContent = e.message; }
+}
+$("#watchToggle").addEventListener("click", () => {
+  const enabled = $("#watchToggle").getAttribute("aria-pressed") === "true";
+  if (!enabled || confirm("关闭定时检测并删除长期检测的基线及提醒记录？原来的一键扫描结果不会删除。")) changeWatch(enabled ? "WATCH_OFF" : "WATCH_ON");
+});
+$("#watchNow").addEventListener("click", () => changeWatch("WATCH_NOW"));
 
 $("#scan").addEventListener("click", async () => {
   if (!extensionContextAvailable) return;
@@ -97,7 +149,7 @@ $("#scan").addEventListener("click", async () => {
     const tab = await activeInstagramTab();
     const response = await sendToInstagram(tab, { type: "SCAN" });
     if (!response?.ok) throw new Error(response?.error || "扫描失败。");
-    $("#status").textContent = "扫描已在后台开始。已有断点会自动合并，完成后重新打开即可查看。";
+    $("#status").textContent = "扫描已在后台开始，将重新读取当前列表。完成后重新打开即可查看，也可随时中断并清零。";
   } catch (error) {
     $("#status").textContent = error.message || String(error);
     $("#notFollowingBackCount").textContent = "—";
@@ -108,11 +160,21 @@ $("#scan").addEventListener("click", async () => {
   }
 });
 
-$("#clear").addEventListener("click", async () => {
-  await chrome.storage.local.remove(["latest", "scanState", "scanCheckpoint"]);
-  render(null);
-  $("#status").textContent = "历史快照已清除。";
-});
+async function resetScan() {
+  if (!extensionContextAvailable) return;
+  if (!confirm("停止所有扫描和长期检测，并清空结果、历史快照、检测基线和断点？已导出的 TXT 不会删除。")) return;
+  $("#reset").disabled = true;
+  $("#scan").disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "RESET_SCAN" });
+    if (!response?.ok) throw new Error(response?.error || "清零失败，请重试。");
+    await loadSnapshot();
+  } catch (error) {
+    $("#status").textContent = `中断清零失败：${error.message}`;
+  } finally { $("#reset").disabled = false; }
+}
+$("#reset").addEventListener("click", resetScan);
+$("#clear").addEventListener("click", resetScan);
 
 $("#export").addEventListener("click", async () => {
   $("#export").disabled = true;
@@ -134,5 +196,5 @@ if (extensionContextAvailable) loadSnapshot().catch((error) => {
 });
 
 if (extensionContextAvailable) chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === "local" && (changes.latest || changes.scanState || changes.scanCheckpoint || changes.exportState)) loadSnapshot();
+  if (areaName === "local" && (changes.latest || changes.scanState || changes.scanCheckpoint || changes.exportState || changes.followerWatch)) loadSnapshot();
 });

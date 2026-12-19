@@ -1,4 +1,4 @@
-Instagram Follow Checker 5.2.0
+Instagram Follow Checker 5.4.1
 安装与使用说明 / Installation and Usage
 
 一、适用范围
@@ -33,6 +33,7 @@ Instagram Follow Checker 5.2.0
 7. 再次点击扩展图标查看进度和结果。
 
 四、结果含义
+可选“开启长期检测”：在自己的主页开启后先建立完整粉丝基线，每 6 小时用临时后台标签页检查人数。下降或上次未核齐才重新读取粉丝，不读取关注。检查完成后只为从完整名单中消失的账号提醒；缺页不报名字，大幅变化留待再次核实。同数换人可能漏过，改名不等于主动取关。保持普通 Chrome 窗口、Instagram 登录并允许桌面通知。关闭检测只删除检测记录；原一键扫描不变。
 “当前未互关”＝你当前关注的账号中，本次核验未在粉丝中找到的账号。
 第一次使用也能检查；新关注但没有回关的人会纳入当次检查。
 “待确认”＝搜索超时或页面没有提供明确证据，不计入未互关。
@@ -40,13 +41,21 @@ Instagram Follow Checker 5.2.0
 它不等于“当前未互关”，且首次运行没有历史变化可显示。
 
 每张列表最多扫描两轮（首次扫描＋一次补扫），补扫前等待 5 秒。
-读取数量比页面总数少 1–3 个时，接受缺口并进入核验；说明中保留真实数量。
+到达当前底部但人数未齐时，先在原列表等待：连续约 12 秒没有新名字、高度或位置变化才结束该轮。识别到“请稍后再试”等限制提示时停止，不自动补扫。
+如果页面一直不加载，点击“用 Instagram 导出文件对比”，选择同一账号同一次全部时间导出的 following 和所有 followers JSON 文件。结果只反映所选文件，不联网、不覆盖上次扫描。
+读取数量比页面总数少 1–3 个或多 1–3 个时，接受差异并进入核验；说明中保留真实数量。
 缺口不能证明账号隐藏了，也可能来自加载不足或计数延迟。未读取账号仍可能漏报。
-若显示“部分完成”，结果未覆盖全部账号；已有进度会保留，可稍后再点击续扫。
+两轮后计数差异超过正负 3 个或总数未知，会停止整个扫描，不进入下一阶段，不覆盖上次结果。
+已有两份断点名单时，可点击“只用已保存断点对比（不重新扫描）”得到待确认差集并导出，不访问 Instagram。
+推荐区账号不计入名单；主页人数非零但列表显示为空时立即停止，等待正常列表恢复。
+若显示“部分完成”，结果未覆盖全部账号；进度会记录，但重新启动时重读当前列表，避免旧名单污染。
+全名查询无结果时会追加部分关键词查询，并精确匹配返回的完整账号。
+搜索空结果不能单独证明未互关：还要求完整的当前粉丝列表及查询前后已知粉丝对照成功。
+候选异常多或连续三个无法核验时停止批量搜索，将剩余账号列为待确认。
 网页扫描无法保证每次都取得全部数据，扩展不会自动取消关注任何账号。
 
 五、本地另存为 TXT
-有保存的扫描结果后点击“本地另存为 TXT”，选择文件夹和文件名。
+有保存的扫描结果后点击“导出粉丝和关注（TXT）”，选择文件夹和文件名。同一个 TXT 先列 Followers（关注我的人），再列 Following（我关注的人）；弹窗也可分别展开两组名单。
 导出最近一次已保存的结果；正在扫描的新结果完成前，导出的可能是上一轮结果。
 文件名带扫描完成时间（UTC，精确到毫秒），正文同时列出：
 - 扫描完成时间、导出时间、本地时区和 UTC 时间；
@@ -63,7 +72,7 @@ TXT 包含使用者自己的账号信息，分享该文件前请自行检查内�
 - 长时间没有新增账号：稍后再试，避免连续点击；扩展不绕过 Instagram 的加载限制。
 - 没有保存窗口：重新加载扩展，检查它的下载权限，查看按钮下方的错误提示。
 - 下载已创建：打开 Chrome 下载列表检查文件位置或下载状态。
-- “清除结果”：删除扩展中保存的结果和断点；已导出的 TXT 不会被删除。
+- “中断并清零”：先停止所有 Instagram 标签页中的扩展扫描，再删除结果、断点与历史库；已导出的 TXT 不会被删除。旧脚本无响应时刷新对应标签页。之后可从自己的个人主页重新扫描。
 - 不要把正在使用的浏览器用户数据文件夹打包给其他人。
 
 七、隐私与权限
@@ -96,7 +105,7 @@ English quick start
    scan button. Keep the Instagram tab open and avoid interacting with its lists.
 5. Reopen the extension to see results. The interface currently uses Chinese:
    一键检查未互关 = Check non-mutual follows; 待确认 = Unverified;
-   本地另存为 TXT = Save results as TXT; 清除结果 = Clear stored results.
+   导出粉丝和关注（TXT） = Save followers and following as TXT; 中断并清零 = Stop all extension scans and reset stored results.
 6. Exported TXT files contain your account data. The distributed ZIP does not.
 No cross-platform end-to-end certification is claimed. Instagram UI changes or
 account restrictions may prevent a complete scan. This is not an official Meta product.

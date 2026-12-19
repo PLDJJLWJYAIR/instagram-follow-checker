@@ -12,9 +12,25 @@
     <p id="status">请打开自己的 Instagram 个人主页。</p>
     <div class="actions">
       <button id="scan">一键检查未互关</button>
-      <button id="export" class="secondary">本地另存为 TXT</button>
+      <button id="reset" class="secondary">中断并清零</button>
+      <button id="export" class="secondary">导出粉丝和关注（TXT）</button>
+      <a href="checkpoint.html" target="_blank" rel="noopener">只用已保存断点对比（不重新扫描）</a>
+      <a href="checkpoint.html#files" target="_blank" rel="noopener">用 Instagram 导出文件对比（不访问主页）</a>
     </div>
     <p id="exportStatus" class="export-status" role="status" aria-live="polite">读取可导出的结果……</p>
+    <section id="savedLists" hidden>
+      <h2>本地名单 · 最近一次已保存的扫描</h2>
+      <details><summary id="followersSummary"></summary><pre id="followersNames"></pre></details>
+      <details><summary id="followingSummary"></summary><pre id="followingNames"></pre></details>
+    </section>
+    <section aria-labelledby="watchTitle">
+      <h2 id="watchTitle">长期检测 · 粉丝变动</h2>
+      <p class="export-status">每 6 小时在后台临时打开自己的主页读人数。首次建基线；之后减少或上次未核齐才读粉丝名单，不扫关注。</p>
+      <button id="watchToggle" class="secondary" aria-pressed="false">开启长期检测</button>
+      <button id="watchNow" class="secondary" hidden>立即检查人数</button>
+      <p id="watchStatus" class="export-status" role="status">未开启</p>
+      <details id="watchEvent" hidden><summary>最近一次名单减少</summary><pre id="watchNames"></pre></details>
+    </section>
     <section>
       <h2>当前未互关 <span id="notFollowingBackCount">0</span></h2>
       <pre id="notFollowingBack">暂无</pre>
@@ -29,7 +45,7 @@
     </section>
     <div class="footer">
       <span>仅读取当前页面，数据保存在本机。</span>
-      <button id="clear" class="link-button">清除结果</button>
+      <button id="clear" class="link-button">中断并清除结果</button>
     </div>
     <script src="report.js"></script>
     <script src="popup.js"></script>

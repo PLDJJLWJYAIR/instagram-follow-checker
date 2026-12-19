@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Instagram 本地断点对比</title>
+  <style>
+    body{font:17px/1.65 system-ui,sans-serif;color:#202938;background:#f5f6f8;margin:0;padding:32px}
+    main{max-width:850px;margin:auto;background:white;padding:32px;border-radius:18px}
+    h1{margin:0 0 12px;font-size:28px}h2{font-size:21px}p{overflow-wrap:anywhere}
+    .notice{background:#fff4d9;padding:16px;border-radius:10px}button{padding:14px 22px;background:#df2869;color:white;border:0;border-radius:10px;font:inherit;cursor:pointer}
+    button:disabled{opacity:.5;cursor:default}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f3f5;padding:18px;border-radius:10px;font-size:17px}
+    .muted{color:#596273}#feedback{min-height:1.7em}
+  </style>
+  <script src="report.js" defer></script>
+  <script src="checkpoint.js" defer></script>
+  <script src="local-files.js" defer></script>
+</head>
+<body><main>
+  <h1>Instagram 本地断点对比</h1>
+  <p class="muted">只读取插件已保存的数据，不打开主页、不滚动列表、不搜索账号，也不修改原断点。</p>
+  <p id="status" role="status">正在读取本地断点……</p>
+  <p id="warning" class="notice">差集表示“未在已读取粉丝名单中找到”，不等于已确认未互关，更不能直接证明谁主动取关。计数相符也不保证名单完整。</p>
+  <button id="export" disabled>另存本次本地对比为 TXT</button>
+  <p id="feedback" role="status" class="muted"></p>
+  <h2 id="candidate-title">待确认差集</h2>
+  <pre id="candidates">等待本地数据</pre>
+  <details><summary id="mutual-title">两份名单中同时出现的账号</summary><pre id="mutual"></pre></details>
+  <section id="files">
+    <h2>用 Instagram 导出的 JSON 对比</h2>
+    <p>不需要断点或重新扫描。请解压同一账号、同一次、全部时间范围的导出包，一次选中其中的 following.json 和所有 followers*.json 名单。不要混用不同日期或账号的文件。</p>
+    <label>选择关注和粉丝文件 <input id="archive-files" type="file" accept=".json" multiple></label>
+    <p id="archive-status" role="status">只在本页内存中计算，不上传，不覆盖扫描记录。</p>
+    <pre id="archive-result" hidden></pre>
+    <button id="archive-save" disabled>导出文件中的粉丝和关注（TXT）</button>
+    <p class="muted">结果只表示导出时两份名单的差集，不是实时状态。程序无法识别漏选的最后一个分卷，也不能据此证明谁主动取关。</p>
+  </section>
+</main></body></html>

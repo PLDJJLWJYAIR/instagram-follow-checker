@@ -1,5 +1,17 @@
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const CONTENT_VERSION = "5.2.0";
+const CONTENT_VERSION = "5.4.1";
+let scanController = null;
+let scanTask = null;
+let resetPending = false;
+function checkCancelled() {
+  if (scanController?.signal.aborted) throw new Error("扫描已中断。");
+}
+const sleep = (ms) => new Promise((resolve, reject) => {
+  const signal = scanController?.signal;
+  if (signal?.aborted) return reject(new Error("扫描已中断。"));
+  const abort = () => { clearTimeout(timer); reject(new Error("扫描已中断。")); };
+  const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
+  signal?.addEventListener("abort", abort, { once: true });
+});
 const COUNT_TOLERANCE = 3;
 const MAX_SCAN_ROUNDS = 2;
 const RETRY_WAIT_MS = 5000;
@@ -7,7 +19,7 @@ const RETRY_WAIT_MS = 5000;
 function acceptableCount(result) {
   if (!Number.isInteger(result.expected) || result.expected < 0) return false;
   const gap = result.expected - result.users.length;
-  return gap >= 0 && gap <= COUNT_TOLERANCE
+  return Math.abs(gap) <= COUNT_TOLERANCE
     && (result.users.length > 0 || result.expected === 0);
 }
 
@@ -95,11 +107,11 @@ function dialogCloseButton(dialog = activeDialog()) {
 
 async function closeDialog() {
   const dialog = activeDialog();
-  if (!dialog) return;
+  if (!dialog || restrictionVisible(dialog)) return;
   const button = dialogCloseButton(dialog);
   if (button && typeof button.click === "function") button.click();
   else button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-  for (let i = 0; i < 15 && activeDialog(); i++) await sleep(100);
+  for (let i = 0; i < 15 && activeDialog() && !scanController?.signal.aborted; i++) await sleep(100);
 }
 
 function scrollContainer(dialog) {
@@ -120,59 +132,124 @@ function scrollContainer(dialog) {
     })[0] || null;
 }
 
+function relationshipListState(dialog) {
+  // Instagram may replace an unavailable relationship list with suggestions.
+  // Inspect exact, visible labels rather than a parent's combined text.
+  const labels = [...dialog.querySelectorAll('h1, h2, h3, h4, [role="heading"], span, p, div')]
+    .filter(isVisible);
+  const text = el => (el.textContent || "").replace(/\s+/g, " ").trim();
+  const recommendation = labels.find(el => /^(为你推荐|為你推薦|推荐用户|推薦用戶|Suggested for you|Suggestions for you|Recommended for you|Suggested accounts)$/i.test(text(el)));
+  const empty = labels.some(el => /^(所有关注你的用户都会显示在这里哦[。.!！]?|关注你的用户会显示在这里[。.!！]?|你关注的用户会显示在这里[。.!！]?|People who follow you will appear here[.!]?|You'll see all the people who follow you here[.!]?|People you follow will appear here[.!]?|No followers yet[.!]?|No following yet[.!]?)$/i.test(text(el)));
+  return { recommendation, empty };
+}
+
+function relationshipAnchors(dialog, state = relationshipListState(dialog)) {
+  if (state.empty) return [];
+  return [...dialog.querySelectorAll('a[href]')].filter(anchor => {
+    if (!isVisible(anchor)) return false;
+    if (!state.recommendation) return true;
+    // Only links strictly before the recommendation section belong to the list.
+    // 2 = DOCUMENT_POSITION_PRECEDING; reject disconnected nodes as well.
+    const position = state.recommendation.compareDocumentPosition(anchor);
+    return Boolean(position & 2) && !(position & 1)
+      && !anchor.contains(state.recommendation);
+  });
+}
+
 function collectVisible(dialog, users, expected) {
-  for (const anchor of dialog.querySelectorAll("a[href]")) {
+  const state = relationshipListState(dialog);
+  if (state.empty && expected !== 0) {
+    throw new Error(`列表显示为空，但主页人数为 ${expected ?? "未知"}；已停止扫描，未覆盖上次结果。推荐账号不会计入，请等正常列表恢复后再试。`);
+  }
+  for (const anchor of relationshipAnchors(dialog, state)) {
     const username = usernameFromHref(anchor.getAttribute("href"));
     if (username) users.add(username);
   }
 }
 
+function restrictionVisible(dialog) {
+  const notices = [
+    ...(dialog?.querySelectorAll?.('h1,h2,h3,[role="heading"],[role="alert"],span,p') || []),
+    ...(typeof document === "undefined" ? [] : document.querySelectorAll('[role="alert"],[role="dialog"] h2,[role="alertdialog"]'))
+  ];
+  return notices.some(el => {
+    const text = (el.textContent || "").trim();
+    return text.length < 600 && /^(?:try again later[.!]?|请稍后再试[。！!]?|請稍後再試[。！!]?)$|^(?:we (?:restrict certain activity|limit how often)|为了保护[你您]?的?社区.{0,40}限制|我们限制了?你.{0,30}频率)/i.test(text) && isVisible(el);
+  });
+}
+
+function checkListAvailable(dialog) {
+  checkCancelled();
+  if (restrictionVisible(dialog)) throw new Error("页面提示操作受限或稍后再试，已停止，不会自动补扫。请保留断点，勿连续重试。");
+  if (dialog?.isConnected === false) throw new Error("列表弹窗已关闭，已停止读取。未把缺失账号计为未互关。");
+}
+
 function setScrollTop(element, top) {
   if (typeof element.scrollTo === "function") element.scrollTo({ top, behavior: "auto" });
   else element.scrollTop = top;
-  element.dispatchEvent(new Event("scroll", { bubbles: true }));
 }
 
 async function scanPass(dialog, users, expected, options) {
-  let stableAtEnd = 0;
-  let container = scrollContainer(dialog);
-  if (!container) throw new Error("找不到列表滚动区域。");
-  setScrollTop(container, options.direction > 0 ? 0 : container.scrollHeight);
-  await sleep(options.initialWait);
-
-  for (let stepIndex = 0; stepIndex < options.maxSteps; stepIndex++) {
+  let container, previousHeight, previousTop, previousSize;
+  let idleMs = 0, waiting = false, moves = 0, lastSaveSize = -1, sawContainer = false;
+  let lastDelay = 0;
+  for (let sample = 0; sample < 1200; sample++) {
+    checkListAvailable(dialog);
     collectVisible(dialog, users, expected);
-    if (options.onCheckpoint && stepIndex % 8 === 0) await options.onCheckpoint();
-    container = scrollContainer(dialog) || container;
-    const beforeSize = users.size;
-    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    const distance = Math.max(260, Math.floor(container.clientHeight * options.stepRatio));
-    const nextTop = options.direction > 0
-      ? Math.min(maxTop, container.scrollTop + distance)
-      : Math.max(0, container.scrollTop - distance);
-    setScrollTop(container, nextTop);
-    await sleep(options.delay);
-    collectVisible(dialog, users, expected);
-
-    const atEnd = options.direction > 0 ? nextTop >= maxTop - 4 : nextTop <= 4;
-    stableAtEnd = atEnd && users.size === beforeSize ? stableAtEnd + 1 : 0;
-    if (stableAtEnd >= options.stableLimit) {
-      await sleep(options.endWait);
-      collectVisible(dialog, users, expected);
-      if (users.size === beforeSize) return;
-      stableAtEnd = 0;
+    if (expected === 0 && relationshipListState(dialog).empty) return;
+    if (users.size !== lastSaveSize) {
+      await options.onCheckpoint?.();
+      lastSaveSize = users.size;
     }
+    if (!container || container.isConnected === false || waiting) container = scrollContainer(dialog);
+    if (container && !sawContainer) {
+      sawContainer = true;
+      if (container.scrollTop > 4) {
+        setScrollTop(container, 0);
+        await sleep(options.delay);
+        continue;
+      }
+    }
+    const height = container?.scrollHeight || 0;
+    const top = container?.scrollTop || 0;
+    const atBottom = !container || height - container.clientHeight - top <= 4;
+    const changed = height !== previousHeight || top !== previousTop || users.size !== previousSize;
+    idleMs = changed ? 0 : idleMs + lastDelay;
+    previousHeight = height;
+    previousTop = top;
+    previousSize = users.size;
+    if (atBottom && users.size === expected && idleMs >= 1000) return;
+    if (idleMs >= 12000) return;
+    const wasWaiting = waiting;
+    waiting = idleMs >= 2000;
+    if (waiting && !wasWaiting) await options.onWait?.(users.size, expected);
+    if (!atBottom && !waiting && (sample === 0 || changed)) {
+      if (moves >= options.maxSteps) return;
+      setScrollTop(container, Math.min(height - container.clientHeight, top + Math.max(260, Math.floor(container.clientHeight * options.stepRatio))));
+      moves++;
+      lastDelay = options.delay;
+    } else {
+      lastDelay = 500;
+    }
+    await sleep(lastDelay);
   }
 }
 
 async function openList(kind) {
+  checkCancelled();
+  checkListAvailable(activeDialog());
   await closeDialog();
+  if (activeDialog()) throw new Error("旧列表尚未关闭，已停止以避免混淆粉丝和关注。");
   const link = statLink(kind);
   if (!link) throw new Error(`找不到${kind === "followers" ? "粉丝" : "关注"}入口，请打开自己的个人主页。`);
   const expected = displayedCount(link);
   link.click();
-  for (let i = 0; i < 50 && !activeDialog(); i++) await sleep(100);
+  for (let i = 0; i < 50 && !activeDialog(); i++) {
+    checkListAvailable(null);
+    await sleep(100);
+  }
   const dialog = activeDialog();
+  checkListAvailable(dialog);
   if (!dialog) throw new Error("列表弹窗没有打开。");
   await sleep(300);
   return { dialog, expected };
@@ -187,6 +264,7 @@ async function collectList(kind, options = {}) {
   const users = new Set(seedMatchesCurrentCount ? (options.seedUsers || []) : []);
 
   const saveCheckpoint = async () => {
+    checkCancelled();
     if (typeof options.onCheckpoint === "function") {
       await options.onCheckpoint([...users], expected);
     }
@@ -194,15 +272,15 @@ async function collectList(kind, options = {}) {
 
   try {
     await scanPass(dialog, users, expected, {
-      direction: 1, stepRatio: 0.78, delay: 300, initialWait: 450,
-      endWait: 1000, stableLimit: 4, maxSteps: 260, onCheckpoint: saveCheckpoint
+      stepRatio: 0.78, delay: 300, maxSteps: 260, onCheckpoint: saveCheckpoint,
+      onWait: options.onWait
     });
     await saveCheckpoint();
 
     // One traversal per round. Retrying is controlled only by collectWithRetries.
   } finally {
-    await saveCheckpoint();
-    await closeDialog();
+    try { if (!scanController?.signal.aborted) await saveCheckpoint(); }
+    finally { await closeDialog(); }
   }
   return { users: [...users], expected, complete: expected !== null && users.size === expected };
 }
@@ -215,7 +293,45 @@ function setInputValue(input, value) {
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-async function searchMembership(kind, candidates, onProgress = async () => {}) {
+function searchQueries(username) {
+  const segments = username.split(/[._]+/).filter(s => s.length >= 3);
+  const keyword = segments.sort((a, b) => b.length - a.length)[0];
+  return [...new Set([username, (keyword || username).slice(0, Math.min(5, username.length - 1))])]
+    .filter(q => q.length >= 2);
+}
+
+async function queryMembership(dialog, input, username, query) {
+  checkListAvailable(dialog);
+  setInputValue(input, "");
+  await sleep(600);
+  let changed = false;
+  const observer = new MutationObserver(() => { changed = true; });
+  observer.observe(dialog, { subtree: true, childList: true, characterData: true });
+  try {
+    setInputValue(input, query);
+    let emptySamples = 0;
+    for (let tick = 0; tick < 24; tick++) {
+      await sleep(250);
+      checkListAvailable(dialog);
+      if (!dialog.isConnected || input.value.trim().toLowerCase() !== query) return "unknown";
+      const busy = [...dialog.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(isVisible);
+      const listState = relationshipListState(dialog);
+      if (listState.empty) return "unknown";
+      const found = relationshipAnchors(dialog, listState).some(anchor =>
+        usernameFromHref(anchor.getAttribute("href")) === username);
+      // The query may be partial, but the returned account must match exactly.
+      if (found && !busy && tick >= 2) return "found";
+      if (listState.recommendation && !found) return "unknown";
+      const empty = [...dialog.querySelectorAll('span, p, div')].some(el =>
+        isVisible(el) && /^(未找到用户|未找到结果|找不到用户|没有找到用户|没有找到结果|无结果|no results found\.?|no users found\.?|no results\.?)$/i.test((el.textContent || "").trim()));
+      emptySamples = changed && empty && !busy && tick >= 3 ? emptySamples + 1 : 0;
+      if (emptySamples >= 3) return "empty";
+    }
+    return "unknown";
+  } finally { observer.disconnect(); }
+}
+
+async function searchMembership(kind, candidates, onProgress = async () => {}, evidence = {}) {
   const result = { found: [], absent: [], unknown: [] };
   if (!candidates.length) return result;
   const { dialog } = await openList(kind);
@@ -225,39 +341,46 @@ async function searchMembership(kind, candidates, onProgress = async () => {}) {
     result.unknown = [...candidates];
     return result;
   }
+  const controls = (evidence.controls || []).slice(0, 2);
+  const healthy = async () => {
+    if (!controls.length) return false;
+    for (const username of controls) {
+      const queries = searchQueries(username);
+      if (await queryMembership(dialog, input, username, queries[queries.length - 1] || username) !== "found") return false;
+    }
+    return true;
+  };
   try {
+    let canConfirmAbsence = evidence.complete === true && await healthy();
+    let uncertainStreak = 0;
     for (const [index, username] of candidates.entries()) {
+      checkCancelled();
       await onProgress(`正在核验${kind === "followers" ? "粉丝" : "关注"}关系 ${index + 1}/${candidates.length}……`);
       let verdict = "unknown";
-      let negativeResponses = 0;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        setInputValue(input, "");
-        await sleep(600);
-        let changed = false;
-        const observer = new MutationObserver(() => { changed = true; });
-        observer.observe(dialog, { subtree: true, childList: true, characterData: true });
-        setInputValue(input, username);
-        let emptySamples = 0;
-        try {
-          for (let tick = 0; tick < 24; tick++) {
-            await sleep(250);
-            if (!dialog.isConnected || input.value.trim().toLowerCase() !== username) break;
-            const busy = [...dialog.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(isVisible);
-            const found = [...dialog.querySelectorAll('a[href]')].some((anchor) =>
-              isVisible(anchor) && usernameFromHref(anchor.getAttribute("href")) === username);
-            if (found && !busy && tick >= 2) { verdict = "found"; break; }
-            const empty = [...dialog.querySelectorAll('span, p, div')].some((el) =>
-              isVisible(el) && /^(未找到用户|未找到结果|找不到用户|没有找到用户|没有找到结果|无结果|no results found\.?|no users found\.?|no results\.?)$/i.test((el.textContent || "").trim()));
-            emptySamples = changed && empty && !busy && tick >= 3 ? emptySamples + 1 : 0;
-            if (emptySamples >= 3) { negativeResponses++; break; }
-          }
-        } finally { observer.disconnect(); }
-        if (verdict === "found") break;
-        // A timeout is unknown. Only two explicit empty responses count as absent.
-        if (negativeResponses === 0) break;
+      const queries = searchQueries(username);
+      const answers = [];
+      for (const query of queries) {
+        const answer = await queryMembership(dialog, input, username, query);
+        answers.push(answer);
+        if (answer === "found") { verdict = "found"; break; }
       }
-      if (verdict !== "found" && negativeResponses === 2) verdict = "absent";
+      // Search absence alone is never enough. Require a complete fresh list,
+      // two different queries, and positive controls before AND after negatives.
+      if (canConfirmAbsence && answers.length >= 2 && answers.every(a => a === "empty")) verdict = "absent";
       result[verdict].push(username);
+      uncertainStreak = verdict === "unknown" ? uncertainStreak + 1 : 0;
+      if (uncertainStreak >= 3) {
+        result.unknown.push(...candidates.slice(index + 1));
+        break;
+      }
+      if (index % 10 === 9 && canConfirmAbsence) {
+        canConfirmAbsence = await healthy();
+        if (!canConfirmAbsence) { result.unknown.push(...candidates.slice(index + 1)); break; }
+      }
+    }
+    if (result.absent.length && (!canConfirmAbsence || !await healthy())) {
+      result.unknown.push(...result.absent);
+      result.absent = [];
     }
   } finally {
     await closeDialog();
@@ -274,14 +397,10 @@ async function verifyFollowerCandidates(candidates) {
 async function scanAll(onProgress = async () => {}) {
   const profile = usernameFromHref(location.href);
   if (!profile) throw new Error("请打开自己的 Instagram 个人主页。");
-  const { scanCheckpoint: storedCheckpoint } = await chrome.storage.local.get("scanCheckpoint");
-  const checkpointIsCurrent = storedCheckpoint?.profile === profile
-    && Date.now() - new Date(storedCheckpoint.updatedAt || 0).getTime() < 24 * 60 * 60 * 1000;
-  const checkpoint = checkpointIsCurrent
-    ? storedCheckpoint
-    : { version: 1, profile, following: null, followers: null, updatedAt: new Date().toISOString() };
+  const checkpoint = { version: 1, profile, following: null, followers: null };
 
   const saveCheckpoint = async (kind, users, expected) => {
+    checkCancelled();
     checkpoint[kind] = { users: [...new Set(users)].sort(), expected };
     checkpoint.phase = kind;
     checkpoint.updatedAt = new Date().toISOString();
@@ -291,7 +410,9 @@ async function scanAll(onProgress = async () => {}) {
   async function collectWithRetries(kind) {
     const label = kind === "following" ? "关注" : "粉丝";
     // Old followers could hide a recent unfollow. Always read them anew.
-    let seed = kind === "following" ? checkpoint.following : null;
+    // Persisted lists may be stale or contaminated. Re-read both lists for
+    // each new run; only union bounded retries from this same run.
+    let seed = null;
     let result;
     for (let attempt = 0; attempt < MAX_SCAN_ROUNDS; attempt++) {
       if (attempt) {
@@ -302,6 +423,7 @@ async function scanAll(onProgress = async () => {}) {
       result = await collectList(kind, {
         seedUsers: seed?.users || [],
         seedExpected: seed?.expected,
+        onWait: (count, expected) => onProgress(`${label}已读取 ${count}/${expected ?? "?"}，正在原列表等待下一批，未重新扫描……`),
         onCheckpoint: async (users, expected) => {
           await saveCheckpoint(kind, users, expected);
           await onProgress(`正在读取${label}：${users.length}/${expected ?? "?"}（${attempt + 1}/${MAX_SCAN_ROUNDS}）……`);
@@ -310,23 +432,33 @@ async function scanAll(onProgress = async () => {}) {
       if (acceptableCount(result)) break;
       seed = result;
     }
-    if (!result.users.length && result.expected !== 0) throw new Error(`${label}列表未读到账号，进度已保留，请稍后重试。`);
+    if (!acceptableCount(result)) {
+      const next = kind === "following" ? "本次尚未读取粉丝，单凭关注断点不能判断谁没回关。" : "两份名单均有数据时，可用已保存断点对比，仅供待确认。";
+      throw new Error(`${label}列表加载异常：读取到 ${result.users.length}/${result.expected ?? "未知"}，${result.expected === null ? "无法确认主页总数" : "数量差异超过允许范围（±3，空列表须单独检查）"}。已停止，不覆盖上次结果。${next}`);
+    }
     return result;
   }
 
   const followingResult = await collectWithRetries("following");
   let warning = "";
-  if (!followingResult.complete) warning += `关注已读 ${followingResult.users.length}/${followingResult.expected ?? "?"}，${acceptableCount(followingResult) ? "缺口在 3 个容差内，已跳过补扫" : "未覆盖全部关注"}；`;
+  if (!followingResult.complete) warning += `关注已读 ${followingResult.users.length}/${followingResult.expected ?? "?"}，计数差异在 ±3 个容差内，已跳过补扫；容差不代表名单完整；`;
 
   await onProgress(`已读取 ${followingResult.users.length} 个关注，正在读取粉丝列表……`);
   const followersResult = await collectWithRetries("followers");
   const followerSet = new Set(followersResult.users);
   const rawCandidates = followingResult.users.filter((username) => !followerSet.has(username));
   if (!followersResult.complete) {
-    warning += `粉丝列表读取 ${followersResult.users.length}/${followersResult.expected ?? "?"}，${acceptableCount(followersResult) ? "缺口在 3 个容差内，已进入核验" : "未读全"}；`;
+    warning += `粉丝列表读取 ${followersResult.users.length}/${followersResult.expected ?? "?"}，计数差异在 ±3 个容差内，已进入核验；未找到的账号仍须保留为待确认；`;
   }
-  await onProgress(`正在复核 ${rawCandidates.length} 个未互关候选……`);
-  const followerCheck = await searchMembership("followers", rawCandidates, onProgress);
+  const suspicious = rawCandidates.length > Math.max(30, Math.ceil(followingResult.users.length * 0.25));
+  if (suspicious) warning += `候选数量异常（${rawCandidates.length}），已停止批量搜索并全部列为待确认，避免大量误判；`;
+  await onProgress(`正在复核 ${rawCandidates.length} 个候选（不等于未互关）……`);
+  const followerCheck = suspicious
+    ? { found: [], absent: [], unknown: rawCandidates }
+    : await searchMembership("followers", rawCandidates, onProgress, {
+      complete: followersResult.complete,
+      controls: followersResult.users.slice(0, 2)
+    });
   // A resumed following list may contain an account the user has since unfollowed.
   const followingCheck = await searchMembership("following", followerCheck.absent, onProgress);
   const notFollowingBack = followingCheck.found;
@@ -354,15 +486,18 @@ let automaticRunning = false;
 
 async function persistAutomaticResult(result) {
   const { latest: previous } = await chrome.storage.local.get("latest");
+  checkCancelled();
   const followers = [...new Set(result.followers)].sort();
   const following = [...new Set(result.following)].sort();
   const followerSet = new Set(followers);
   const previousFollowers = new Set(previous?.followers || []);
-  const comparable = previous?.profile === result.profile && previous?.followersComplete && result.followersComplete;
+  const comparable = ["5.3.2", "5.3.3", "5.4.0", CONTENT_VERSION].includes(previous?.version) && previous?.profile === result.profile
+    && !previous.partial && !result.partial && previous?.followersComplete && result.followersComplete;
   const unfollowed = comparable
     ? [...previousFollowers].filter((username) => !followerSet.has(username)).sort()
     : [];
   const latest = {
+    version: CONTENT_VERSION,
     profile: result.profile,
     partial: Boolean(result.partial),
     unresolved: result.unresolved || [],
@@ -390,18 +525,31 @@ async function persistAutomaticResult(result) {
   if (!result.partial) await chrome.storage.local.remove("scanCheckpoint");
 }
 
-async function runAutomaticScan() {
-  if (automaticRunning || manualRunning) throw new Error("已有扫描正在进行。");
+function runAutomaticScan() {
+  if (automaticRunning || manualRunning || resetPending) throw new Error("已有扫描或清零正在进行。");
   automaticRunning = true;
+  scanController = new AbortController();
+  scanTask = performAutomaticScan();
+  return scanTask;
+}
+
+async function performAutomaticScan() {
   const startedAt = new Date().toISOString();
   try {
+    const { scanState, followerWatch } = await chrome.storage.local.get(["scanState","followerWatch"]);
+    if (scanState?.status === "resetting") return;
+    if (followerWatch?.job) throw new Error("长期检测正在运行，请等它完成后再开始一键扫描。");
+    checkCancelled();
     await chrome.storage.local.set({ scanState: { status: "running", message: "正在启动扫描……", startedAt } });
     const result = await scanAll(async (message) => {
+      checkCancelled();
       await chrome.storage.local.set({ scanState: { status: "running", message, startedAt, updatedAt: new Date().toISOString() } });
     });
+    checkCancelled();
     await persistAutomaticResult(result);
   } catch (error) {
-    await closeDialog();
+    if (scanController?.signal.aborted) return;
+    await closeDialog().catch(() => {});
     await chrome.storage.local.set({
       scanState: {
         status: "error",
@@ -412,6 +560,16 @@ async function runAutomaticScan() {
   } finally {
     automaticRunning = false;
   }
+}
+
+async function stopAutomaticScan() {
+  resetPending = true;
+  scanController?.abort();
+  await scanTask;
+  // No late progress/result writes can occur after this acknowledgement.
+  scanController = null;
+  scanTask = null;
+  return { ok: true };
 }
 
 let manualRunning = false;
@@ -692,9 +850,98 @@ async function startManualWorkflow() {
   }
 }
 
+function monitorIdentity() {
+  const profile = usernameFromHref(location.href);
+  const scope = document.querySelector("main") || document;
+  const owner = [...scope.querySelectorAll('a[href^="/accounts/edit"],button,[role="button"],a')].some(el =>
+    isVisible(el) && (el.pathname === "/accounts/edit/" || /^(edit profile|编辑主页|编辑个人资料|编辑个人主页|編輯個人檔案)$/i.test((el.innerText || "").trim())));
+  if (!profile || !owner) throw new Error("尚未确认是自己的个人主页（未看到编辑主页入口）。");
+  const links = [...scope.querySelectorAll('a[href],button,[role="link"]')].filter(isVisible);
+  const link = links.find(el => el.pathname === `/${profile}/followers/`)
+    || links.find(el => /^(?:[\d,\s]+\s*(?:粉丝|followers?)|(?:粉丝|followers?)\s*[\d,\s]+)$/i.test((el.innerText || "").trim()));
+  if (!link) throw new Error("未找到粉丝人数入口。");
+  const values = [link.getAttribute("title"), link.querySelector("[title]")?.getAttribute("title"), link.innerText, link.getAttribute("aria-label")];
+  for (const v of values) {
+    const m = /^(?:(?:粉丝|followers?)\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\s*(?:粉丝|followers?))?$/i.exec(v?.trim() || "");
+    if (m && Number.isSafeInteger(Number(m[1].replaceAll(",", "")))) return {profile,link,count:Number(m[1].replaceAll(",", ""))};
+  }
+  throw new Error("主页没有精确粉丝数，不使用缩写或猜测值。");
+}
+
+let watchToken = null;
+async function monitorRead(config) {
+  let count;
+  try {
+    let identity;
+    for (let i = 0; i < 16; i++) {
+      checkListAvailable(activeDialog());
+      try { identity = monitorIdentity(); break; } catch (e) { if (i === 15) throw e; }
+      await sleep(500);
+    }
+    if (identity.profile !== config.profile || activeDialog()) throw new Error("账号或主页状态已变，跳过本次检查。");
+    count = identity.count;
+    if (!config.needsBase && count >= config.seen) return {kind:"count", count};
+    identity.link.click();
+    for (let i = 0; i < 24 && !activeDialog(); i++) {
+      checkListAvailable(null); await sleep(250);
+    }
+    const dialog = activeDialog();
+    checkListAvailable(dialog);
+    if (!dialog) throw new Error("粉丝列表未打开。");
+    const users = new Set();
+    await scanPass(dialog, users, count, {stepRatio:.78, delay:300, maxSteps:260});
+    const empty = !count && relationshipListState(dialog).empty;
+    await closeDialog();
+    const after = monitorIdentity();
+    if (after.profile !== config.profile) throw new Error("账号已切换，未进行对比。");
+    return {kind:"list", count, endCount:after.count, users:[...users], empty};
+  } catch (e) {
+    return {kind:/操作受限|稍后再试|未确认是自己/.test(e.message) ? "paused" : "error", count, message:e.message};
+  }
+}
+
+async function launchWatchDocument(id) {
+  const config = await chrome.runtime.sendMessage({type:"WATCH_READY", id});
+  if (!config?.ok || automaticRunning || resetPending) return;
+  watchToken = id;
+  scanController = new AbortController();
+  try {
+    scanTask = monitorRead(config);
+    const result = await scanTask;
+    if (!scanController?.signal.aborted && watchToken === id) await chrome.runtime.sendMessage({type:"WATCH_RESULT",id,result});
+  } finally { watchToken = null; }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "WATCH_START") {
+    sendResponse({ok:true});
+    launchWatchDocument(message.id).catch(console.error); return;
+  }
+  if (message?.type === "WATCH_IDENTIFY") {
+    try { sendResponse({ok:true,profile:monitorIdentity().profile}); }
+    catch(e) { sendResponse({ok:false,error:e.message}); }
+    return;
+  }
+  if (message?.type === "WATCH_CANCEL") {
+    const owned = watchToken === message.id;
+    if (owned) scanController?.abort();
+    sendResponse({ok:true,owned}); return;
+  }
+  if (message?.type === "STOP_SCAN") {
+    stopAutomaticScan().then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "RESET_DONE") {
+    resetPending = false;
+    sendResponse({ ok: true });
+    return;
+  }
   if (message?.type === "GET_CONTENT_VERSION") {
     sendResponse({ ok: true, version: CONTENT_VERSION });
+    return;
+  }
+  if (["BUILD_FOLLOWING_LIBRARY", "COMPARE_WITH_LIBRARY", "START_MANUAL"].includes(message?.type)) {
+    sendResponse({ ok: false, error: "旧版手动入口已停用，请使用一键扫描。" });
     return;
   }
   if (message?.type === "BUILD_FOLLOWING_LIBRARY") {
@@ -725,10 +972,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return;
   }
   if (message?.type !== "SCAN") return;
-  if (automaticRunning || manualRunning) {
+  if (automaticRunning || manualRunning || resetPending || watchToken) {
     sendResponse({ ok: false, error: "已有扫描正在进行。" });
     return;
   }
   sendResponse({ ok: true, started: true });
   runAutomaticScan();
 });
+
+if (typeof location !== "undefined" && /^#igfc-watch=[a-f0-9-]{36}$/.test(location.hash || "")) {
+  launchWatchDocument(location.hash.slice("#igfc-watch=".length)).catch(console.error);
+}

@@ -1,4 +1,47 @@
 importScripts("report.js");
+importScripts("monitor.js");
+
+let resetTask = null;
+function reloadAndWait(tabId) {
+  return new Promise((resolve, reject) => {
+    const finish = error => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(updated);
+      error ? reject(error) : resolve();
+    };
+    const updated = (id, info) => { if (id === tabId && info.status === "complete") finish(); };
+    const timer = setTimeout(() => finish(new Error("页面刷新未完成；为避免旧任务写回，请等待加载后重新清零。")), 15000);
+    chrome.tabs.onUpdated.addListener(updated);
+    chrome.tabs.reload(tabId).catch(finish);
+  });
+}
+async function resetAllScans() {
+  await chrome.storage.local.set({ scanState: { status: "resetting", message: "正在停止扫描并清零……" } });
+  if (chrome.alarms) await watchSerial(disableWatch);
+  const tabs = await chrome.tabs.query({ url: "https://www.instagram.com/*" });
+  try {
+    for (const tab of tabs) {
+      let stopped = false;
+      try {
+        let timer;
+        const response = await Promise.race([
+          chrome.tabs.sendMessage(tab.id, { type: "STOP_SCAN" }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("停止超时")), 3000); })
+        ]).finally(() => clearTimeout(timer));
+        stopped = response?.ok === true;
+      } catch { /* Old or disconnected scripts must be stopped by navigation. */ }
+      if (!stopped) await reloadAndWait(tab.id);
+    }
+    // Await all content-script writes before removing data. Exported files stay.
+    await chrome.storage.local.remove(["latest", "scanCheckpoint", "followingLibrary", "exportState"]);
+    await chrome.storage.local.set({ scanState: { status: "idle", message: "已中断并清零。回到自己的个人主页，点击一键检查即可重新扫描。" } });
+    return { ok: true };
+  } finally {
+    for (const tab of tabs) {
+      try { await chrome.tabs.sendMessage(tab.id, { type: "RESET_DONE" }); } catch { /* Reloading. */ }
+    }
+  }
+}
 
 async function exportLatestResult() {
   try {
@@ -30,6 +73,14 @@ async function exportLatestResult() {
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "RESET_SCAN") {
+    if (!resetTask) resetTask = resetAllScans().catch(async error => {
+      await chrome.storage.local.set({ scanState: { status: "error", message: `清零未完成，请重试：${error.message}` } });
+      throw error;
+    }).finally(() => { resetTask = null; });
+    resetTask.then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message?.type !== "EXPORT_TXT") return;
   exportLatestResult().then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
   return true;
